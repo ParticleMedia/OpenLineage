@@ -11,11 +11,14 @@ import static io.openlineage.hive.hooks.TransformationInfo.Subtypes.JOIN;
 import static io.openlineage.hive.hooks.TransformationInfo.Subtypes.SORT;
 import static io.openlineage.hive.hooks.TransformationInfo.Subtypes.WINDOW;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import io.openlineage.hive.InMemoryHiveTestBase;
 import io.openlineage.hive.hooks.OutputCLL;
 import io.openlineage.hive.hooks.TransformationInfo;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashSet;
 import org.apache.hadoop.hive.ql.udf.UDFAcos;
 import org.apache.hadoop.hive.ql.udf.UDFCrc32;
@@ -590,5 +593,33 @@ public class ColumnLineageCollectorTest extends InMemoryHiveTestBase {
     assertThat(outputCLL.getDatasetDependencies().get("default.transactions.transactiontype"))
         .containsExactlyInAnyOrder(
             TransformationInfo.indirect(GROUP_BY), TransformationInfo.indirect(SORT));
+  }
+
+  @Test
+  void unresolvedSubqueryColumnIsReportedByName() {
+    QueryExpr subQuery = new QueryExpr("t0");
+    subQuery.addSelectExpression("user_id", new GenericExpr(new ArrayList<>()));
+    ColumnExpr column = new ColumnExpr("missing");
+    column.setQueries(Collections.singletonList(subQuery));
+
+    assertThatThrownBy(
+            () ->
+                ColumnLineageCollector.handleColumnExpression(
+                    null, "c", column, TransformationInfo.identity()))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("`missing`")
+        .hasMessageContaining("`t0`")
+        .hasMessageContaining("[user_id]");
+  }
+
+  @Test
+  void unknownTableAliasIsReportedByName() throws TException {
+    createTable("t1", "s;struct<f:int>");
+    String queryString = "CREATE TABLE xxx AS SELECT t1.s.f FROM t1";
+
+    assertThatThrownBy(() -> getOutputCLL(queryString, "default.xxx", "f;int"))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("Table alias not found")
+        .hasMessageContaining("[t1]");
   }
 }

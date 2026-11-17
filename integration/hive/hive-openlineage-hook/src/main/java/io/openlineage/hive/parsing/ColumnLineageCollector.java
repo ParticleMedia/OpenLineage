@@ -140,6 +140,12 @@ public class ColumnLineageCollector {
       traverseExpression(outputCLL, outputColumn, column.getExpression(), transformationInfo);
     } else {
       for (QueryExpr query : column.getQueries()) {
+        if (column.getIndex() < 0 || column.getIndex() >= query.getSelectExpressions().size()) {
+          throw new IllegalStateException(
+              String.format(
+                  "Column not found: `%s` in subquery `%s` (available columns: %s)",
+                  column.getName(), query.getId(), query.getSelectAliases()));
+        }
         handleQueryExpression(
             outputCLL, outputColumn, query, transformationInfo, column.getIndex());
       }

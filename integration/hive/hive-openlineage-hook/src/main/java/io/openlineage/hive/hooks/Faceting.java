@@ -55,6 +55,7 @@ import org.apache.hadoop.hive.ql.hooks.HookContext;
 import org.apache.hadoop.hive.ql.hooks.ReadEntity;
 import org.apache.hadoop.hive.ql.hooks.WriteEntity;
 import org.apache.hadoop.hive.ql.metadata.Table;
+import org.apache.hadoop.hive.ql.parse.QB;
 import org.apache.hadoop.hive.ql.parse.SemanticAnalyzer;
 import org.apache.hive.common.util.HiveVersionInfo;
 
@@ -118,11 +119,7 @@ public class Faceting {
   public static List<OutputDataset> getOutputDatasets(
       OpenLineageContext olContext, List<InputDataset> inputDatasets) {
     HookContext hookContext = olContext.getHookContext();
-    SemanticAnalyzer semanticAnalyzer =
-        HiveUtils.analyzeQuery(
-            hookContext.getConf(),
-            hookContext.getQueryState(),
-            hookContext.getQueryPlan().getQueryString());
+    QB queryBlock = analyzeQueryForColumnLineage(hookContext);
 
     boolean datasetLineageEnabled =
         hookContext
@@ -142,14 +139,8 @@ public class Faceting {
         SymlinksDatasetFacet symlinksFacet = getSymlinkFacets(ol, di);
         DatasetFacetsBuilder datasetFacetsBuilder =
             ol.newDatasetFacetsBuilder().schema(schemaFacet).symlinks(symlinksFacet);
-        QueryExpr query =
-            Parsing.buildQueryTree(semanticAnalyzer.getQB(), outputTable.getFullyQualifiedName());
-        OutputCLL outputCLL = ColumnLineageCollector.collectCLL(query, outputTable);
-        ColumnLineageDatasetFacet columnsFacet =
-            getColumnFacets(ol, datasetLineageEnabled, inputDatasets, outputCLL);
-        if (!columnsFacet.getFields().getAdditionalProperties().isEmpty()) {
-          datasetFacetsBuilder.columnLineage(columnsFacet);
-        }
+        tryGetColumnLineageFacet(ol, queryBlock, outputTable, datasetLineageEnabled, inputDatasets)
+            .ifPresent(datasetFacetsBuilder::columnLineage);
         outputs.add(
             ol.newOutputDatasetBuilder()
                 .namespace(getDatasetNamespace(olContext))
@@ -159,6 +150,62 @@ public class Faceting {
       }
     }
     return outputs;
+  }
+
+  /**
+   * Re-analyzes the query to obtain the {@link QB} that column-level lineage is derived from.
+   *
+   * <p>Column-level lineage is best effort. If the query cannot be analyzed, {@code null} is
+   * returned so that the event is still emitted with its input and output datasets.
+   */
+  private static QB analyzeQueryForColumnLineage(HookContext hookContext) {
+    try {
+      SemanticAnalyzer semanticAnalyzer =
+          HiveUtils.analyzeQuery(
+              hookContext.getConf(),
+              hookContext.getQueryState(),
+              hookContext.getQueryPlan().getQueryString());
+      return semanticAnalyzer.getQB();
+    } catch (Exception | StackOverflowError e) {
+      log.warn(
+          "Could not analyze the query for column-level lineage; emitting the event without it", e);
+      return null;
+    }
+  }
+
+  /**
+   * Builds the column-level lineage facet of an output table, or returns an empty {@link Optional}
+   * when there is none or when it cannot be computed.
+   *
+   * <p>The column-level lineage parser does not support every query shape. A parsing failure must
+   * not cost the event its output dataset, so the failure is logged and the dataset is emitted
+   * without the column lineage facet.
+   */
+  static Optional<ColumnLineageDatasetFacet> tryGetColumnLineageFacet(
+      OpenLineage ol,
+      QB queryBlock,
+      Table outputTable,
+      boolean datasetLineageEnabled,
+      List<InputDataset> inputDatasets) {
+    if (queryBlock == null) {
+      return Optional.empty();
+    }
+    try {
+      QueryExpr query = Parsing.buildQueryTree(queryBlock, outputTable.getFullyQualifiedName());
+      OutputCLL outputCLL = ColumnLineageCollector.collectCLL(query, outputTable);
+      ColumnLineageDatasetFacet columnsFacet =
+          getColumnFacets(ol, datasetLineageEnabled, inputDatasets, outputCLL);
+      if (columnsFacet.getFields().getAdditionalProperties().isEmpty()) {
+        return Optional.empty();
+      }
+      return Optional.of(columnsFacet);
+    } catch (Exception | StackOverflowError e) {
+      log.warn(
+          "Could not compute column-level lineage for the output table; "
+              + "emitting the dataset without it",
+          e);
+      return Optional.empty();
+    }
   }
 
   public static InputDataset getInputDataset(Table table, List<InputDataset> inputDatasets) {
@@ -401,17 +448,17 @@ public class Faceting {
   private static Optional<OpenLineage.ParentRunFacet> getParentRunFacet(
       OpenLineageContext olContext) {
     Configuration conf = olContext.getHookContext().getConf();
-    
+
     String parentRunId = conf.get("openlineage.parentRunId");
     if (parentRunId == null) {
       parentRunId = System.getenv("OPENLINEAGE_PARENT_RUN_ID");
     }
-    
+
     String parentJobName = conf.get("openlineage.parentJobName");
     if (parentJobName == null) {
       parentJobName = System.getenv("OPENLINEAGE_PARENT_JOB_NAME");
     }
-    
+
     String parentJobNamespace = conf.get("openlineage.parentJobNamespace");
     if (parentJobNamespace == null) {
       parentJobNamespace = System.getenv("OPENLINEAGE_PARENT_JOB_NAMESPACE");

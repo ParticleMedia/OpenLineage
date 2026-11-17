@@ -275,6 +275,12 @@ public class Parsing {
     String columnName = node.getChild(1).getText();
     String tabAlias = node.getChild(0).getChild(0).getText();
     List<QueryExpr> subQueries = query.getSubQueries().get(tabAlias);
+    if (subQueries == null || subQueries.isEmpty()) {
+      throw new IllegalStateException(
+          String.format(
+              "Table alias not found: `%s` for column `%s` (known aliases: %s)",
+              tabAlias, columnName, query.getSubQueries().keySet()));
+    }
     int columnIndex =
         subQueries.get(0).getSelectAliases().indexOf(columnName.toLowerCase(Locale.ROOT));
     ColumnExpr column = new ColumnExpr(columnName.toLowerCase(Locale.ROOT));
