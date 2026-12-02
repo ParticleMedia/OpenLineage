@@ -27,6 +27,7 @@ import io.openlineage.hive.api.OpenLineageContext;
 import io.openlineage.hive.client.EventEmitter;
 import io.openlineage.hive.client.HiveOpenLineageConfigParser;
 import io.openlineage.hive.client.Versions;
+import io.openlineage.hive.facets.HivePartitionSubset;
 import io.openlineage.hive.facets.HivePropertiesFacet;
 import io.openlineage.hive.facets.HivePropertiesFacetBuilder;
 import io.openlineage.hive.facets.HiveQueryInfoFacet;
@@ -40,11 +41,14 @@ import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.UUID;
 import java.util.stream.Collectors;
 import lombok.extern.slf4j.Slf4j;
@@ -52,8 +56,7 @@ import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.hive.metastore.api.FieldSchema;
 import org.apache.hadoop.hive.ql.hooks.Entity;
 import org.apache.hadoop.hive.ql.hooks.HookContext;
-import org.apache.hadoop.hive.ql.hooks.ReadEntity;
-import org.apache.hadoop.hive.ql.hooks.WriteEntity;
+import org.apache.hadoop.hive.ql.metadata.Partition;
 import org.apache.hadoop.hive.ql.metadata.Table;
 import org.apache.hadoop.hive.ql.parse.QB;
 import org.apache.hadoop.hive.ql.parse.SemanticAnalyzer;
@@ -73,29 +76,83 @@ public class Faceting {
     }
   }
 
+  /** A table a query touched, with the partitions of it that Hive reported (none = not stated). */
+  private static final class TableAccess {
+    final Table table;
+    final Map<String, Map<String, String>> partitions = new TreeMap<>();
+
+    TableAccess(Table table) {
+      this.table = table;
+    }
+  }
+
+  /**
+   * Groups read or write entities by table, in first-seen order. Hive reports a partitioned table
+   * as one entity per partition (after pruning, for reads), which used to become one identical
+   * dataset each; here they become one dataset that carries the partition names.
+   */
+  private static Map<String, TableAccess> groupByTable(
+      Configuration conf, Collection<? extends Entity> entities) {
+    Map<String, TableAccess> byTable = new LinkedHashMap<>();
+    for (Entity entity : entities) {
+      Entity.Type entityType = entity.getType();
+      if ((entityType != Entity.Type.TABLE && entityType != Entity.Type.PARTITION)
+          || entity.isDummy()) {
+        continue;
+      }
+      sanitizeEntity(conf, entity);
+      Table table = entity.getTable();
+      TableAccess access =
+          byTable.computeIfAbsent(table.getFullyQualifiedName(), k -> new TableAccess(table));
+      if (entityType == Entity.Type.PARTITION) {
+        addPartition(access, entity);
+      }
+    }
+    return byTable;
+  }
+
+  private static void addPartition(TableAccess access, Entity entity) {
+    try {
+      Partition partition = entity.getPartition();
+      if (partition == null) {
+        return;
+      }
+      String name = partition.getName();
+      if (name != null && !name.isEmpty()) {
+        access.partitions.put(name, new LinkedHashMap<>(partition.getSpec()));
+      }
+    } catch (RuntimeException e) {
+      // Partition metadata is an extra; the dataset is still reported at table level.
+      log.debug("Could not read the partition of entity {}", entity, e);
+    }
+  }
+
   public static List<InputDataset> getInputDatasets(OpenLineageContext olContext) {
     List<InputDataset> inputs = new ArrayList<>();
-    for (ReadEntity input : olContext.getReadEntities()) {
-      Entity.Type entityType = input.getType();
-      if ((entityType == Entity.Type.TABLE || entityType == Entity.Type.PARTITION)
-          && !input.isDummy()) {
-        sanitizeEntity(olContext.getHookContext().getConf(), input);
-        Table table = input.getTable();
-        DatasetIdentifier di = HiveUtils.getDatasetIdentifierFromTable(table);
-        OpenLineage ol = olContext.getOpenLineage();
-        SchemaDatasetFacet schemaFacet = getSchemaDatasetFacet(ol, table);
-        SymlinksDatasetFacet symlinksDatasetFacet = getSymlinkFacets(ol, di);
-        inputs.add(
-            ol.newInputDatasetBuilder()
-                .namespace(getDatasetNamespace(olContext))
-                .name(di.getName())
-                .facets(
-                    ol.newDatasetFacetsBuilder()
-                        .schema(schemaFacet)
-                        .symlinks(symlinksDatasetFacet)
-                        .build())
+    Configuration conf = olContext.getHookContext().getConf();
+    OpenLineage ol = olContext.getOpenLineage();
+    for (TableAccess access : groupByTable(conf, olContext.getReadEntities()).values()) {
+      Table table = access.table;
+      DatasetIdentifier di = HiveUtils.getDatasetIdentifierFromTable(table);
+      SchemaDatasetFacet schemaFacet = getSchemaDatasetFacet(ol, table);
+      SymlinksDatasetFacet symlinksDatasetFacet = getSymlinkFacets(ol, di);
+      OpenLineage.InputDatasetBuilder builder =
+          ol.newInputDatasetBuilder()
+              .namespace(getDatasetNamespace(olContext))
+              .name(di.getName())
+              .facets(
+                  ol.newDatasetFacetsBuilder()
+                      .schema(schemaFacet)
+                      .symlinks(symlinksDatasetFacet)
+                      .build());
+      if (!access.partitions.isEmpty()) {
+        builder.inputFacets(
+            ol.newInputDatasetInputFacetsBuilder()
+                .put(
+                    HivePartitionSubset.FACET_KEY, new HivePartitionSubset.Input(access.partitions))
                 .build());
       }
+      inputs.add(builder.build());
     }
     return inputs;
   }
@@ -127,27 +184,31 @@ public class Faceting {
             .getBoolean(HiveOpenLineageConfigParser.DATASET_LINEAGE_ENABLED_KEY, true);
 
     List<OutputDataset> outputs = new ArrayList<>();
-    for (WriteEntity output : olContext.getWriteEntities()) {
-      Entity.Type entityType = output.getType();
-      if ((entityType == Entity.Type.TABLE || entityType == Entity.Type.PARTITION)
-          && !output.isDummy()) {
-        sanitizeEntity(olContext.getHookContext().getConf(), output);
-        Table outputTable = output.getTable();
-        DatasetIdentifier di = HiveUtils.getDatasetIdentifierFromTable(outputTable);
-        OpenLineage ol = olContext.getOpenLineage();
-        SchemaDatasetFacet schemaFacet = getSchemaDatasetFacet(ol, outputTable);
-        SymlinksDatasetFacet symlinksFacet = getSymlinkFacets(ol, di);
-        DatasetFacetsBuilder datasetFacetsBuilder =
-            ol.newDatasetFacetsBuilder().schema(schemaFacet).symlinks(symlinksFacet);
-        tryGetColumnLineageFacet(ol, queryBlock, outputTable, datasetLineageEnabled, inputDatasets)
-            .ifPresent(datasetFacetsBuilder::columnLineage);
-        outputs.add(
-            ol.newOutputDatasetBuilder()
-                .namespace(getDatasetNamespace(olContext))
-                .name(di.getName())
-                .facets(datasetFacetsBuilder.build())
+    OpenLineage ol = olContext.getOpenLineage();
+    for (TableAccess access :
+        groupByTable(hookContext.getConf(), olContext.getWriteEntities()).values()) {
+      Table outputTable = access.table;
+      DatasetIdentifier di = HiveUtils.getDatasetIdentifierFromTable(outputTable);
+      SchemaDatasetFacet schemaFacet = getSchemaDatasetFacet(ol, outputTable);
+      SymlinksDatasetFacet symlinksFacet = getSymlinkFacets(ol, di);
+      DatasetFacetsBuilder datasetFacetsBuilder =
+          ol.newDatasetFacetsBuilder().schema(schemaFacet).symlinks(symlinksFacet);
+      tryGetColumnLineageFacet(ol, queryBlock, outputTable, datasetLineageEnabled, inputDatasets)
+          .ifPresent(datasetFacetsBuilder::columnLineage);
+      OpenLineage.OutputDatasetBuilder builder =
+          ol.newOutputDatasetBuilder()
+              .namespace(getDatasetNamespace(olContext))
+              .name(di.getName())
+              .facets(datasetFacetsBuilder.build());
+      if (!access.partitions.isEmpty()) {
+        builder.outputFacets(
+            ol.newOutputDatasetOutputFacetsBuilder()
+                .put(
+                    HivePartitionSubset.FACET_KEY,
+                    new HivePartitionSubset.Output(access.partitions))
                 .build());
       }
+      outputs.add(builder.build());
     }
     return outputs;
   }
