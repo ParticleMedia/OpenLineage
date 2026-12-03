@@ -6,16 +6,21 @@
 package io.openlineage.spark.agent.lifecycle.plan;
 
 import io.openlineage.client.OpenLineage;
+import io.openlineage.spark.agent.util.PartitionSubsetUtils;
 import io.openlineage.spark.agent.util.PathUtils;
+import io.openlineage.spark.agent.util.ScalaConversionUtils;
 import io.openlineage.spark.api.OpenLineageContext;
 import io.openlineage.spark.api.QueryPlanVisitor;
 import io.openlineage.spark.api.SparkDatasetBuilder;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import org.apache.spark.sql.catalyst.catalog.CatalogTable;
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan;
 import org.apache.spark.sql.hive.execution.InsertIntoHiveTable;
+import scala.Option;
 
 /**
  * {@link LogicalPlan} visitor that matches an {@link InsertIntoHiveTable} and extracts the output
@@ -54,6 +59,20 @@ public class InsertIntoHiveTableVisitor
       builder.lifecycleStateChange(
           OpenLineage.LifecycleStateChangeDatasetFacet.LifecycleStateChange.OVERWRITE);
     }
+    Map<String, String> staticValues = new HashMap<>();
+    ScalaConversionUtils.<String, Option<String>>fromMap(cmd.partition())
+        .forEach(
+            (column, value) -> {
+              if (value.isDefined()) {
+                staticValues.put(column, value.get());
+              }
+            });
+    PartitionSubsetUtils.addStaticPartition(
+        context,
+        builder.getInner(),
+        builder.getName(),
+        ScalaConversionUtils.<String>fromSeq(table.partitionColumnNames()),
+        staticValues);
     return Collections.singletonList(builder.build());
   }
 

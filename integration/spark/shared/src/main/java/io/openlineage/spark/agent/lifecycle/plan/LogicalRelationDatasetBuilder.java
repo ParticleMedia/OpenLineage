@@ -14,6 +14,7 @@ import io.openlineage.client.utils.DatasetIdentifier;
 import io.openlineage.spark.agent.lifecycle.plan.handlers.ExtensionLineageRelationHandler;
 import io.openlineage.spark.agent.lifecycle.plan.handlers.JdbcRelationHandler;
 import io.openlineage.spark.agent.util.DatasetVersionUtils;
+import io.openlineage.spark.agent.util.PartitionSubsetUtils;
 import io.openlineage.spark.agent.util.PathUtils;
 import io.openlineage.spark.agent.util.PlanUtils;
 import io.openlineage.spark.agent.util.ScalaConversionUtils;
@@ -181,6 +182,7 @@ public class LogicalRelationDatasetBuilder<D extends OpenLineage.Dataset>
             v -> DatasetVersionUtils.buildVersionOutputFacets(context, datasetFacetsBuilder, v));
 
     addCatalogAndStorageFacets(catalogTable, datasetFacetsBuilder);
+    PartitionSubsetUtils.addPrunedPartitions(context, datasetFacetsBuilder, di.getName(), logRel);
     return Collections.singletonList(sparkBuilder.build());
   }
 

@@ -6,9 +6,11 @@
 package io.openlineage.spark.agent.lifecycle.plan;
 
 import io.openlineage.client.OpenLineage.Dataset;
+import io.openlineage.spark.agent.util.PartitionSubsetUtils;
 import io.openlineage.spark.api.DatasetFactory;
 import io.openlineage.spark.api.OpenLineageContext;
 import io.openlineage.spark.api.QueryPlanVisitor;
+import io.openlineage.spark.api.SparkDatasetBuilder;
 import java.util.Collections;
 import java.util.List;
 import lombok.NonNull;
@@ -38,12 +40,10 @@ public class HiveTableRelationVisitor<D extends Dataset>
     }
 
     HiveTableRelation hiveTable = (HiveTableRelation) x;
-    return Collections.singletonList(
-        factory
-            .sparkDatasetBuilder()
-            .dataset(hiveTable.tableMeta())
-            .schema(x.schema())
-            .catalog()
-            .build());
+    SparkDatasetBuilder<D> builder =
+        factory.sparkDatasetBuilder().dataset(hiveTable.tableMeta()).schema(x.schema()).catalog();
+    PartitionSubsetUtils.addPrunedPartitions(
+        context, builder.getInner(), builder.getName(), hiveTable);
+    return Collections.singletonList(builder.build());
   }
 }
