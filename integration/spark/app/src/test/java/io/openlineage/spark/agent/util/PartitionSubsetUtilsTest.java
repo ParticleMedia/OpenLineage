@@ -339,6 +339,36 @@ class PartitionSubsetUtilsTest {
         .containsExactly("pdate=2026-11-18");
   }
 
+  /** A read of more partitions than the cap, through the listener, as the event carries it. */
+  @Test
+  void listenerEvent_statesRangeAndCountOfALongRead() throws Exception {
+    int total = PartitionSubsetUtils.MAX_PARTITIONS + 5;
+    spark.sql("CREATE TABLE src_many (a INT, p STRING) USING parquet PARTITIONED BY (p)");
+    spark.sql("CREATE TABLE dst_many (a INT) USING parquet");
+    spark.sql(
+        "INSERT INTO src_many SELECT CAST(id AS INT), lpad(CAST(id AS STRING), 4, '0') "
+            + "FROM range("
+            + total
+            + ")");
+    spark.sql("INSERT OVERWRITE TABLE dst_many SELECT a FROM src_many WHERE p >= '0000'");
+
+    JsonNode event = awaitCompleteEventWriting("dst_many");
+    JsonNode subset = null;
+    for (JsonNode candidate : event.path("inputs")) {
+      if (candidate.path("name").asText().endsWith("src_many")) {
+        subset = candidate.path("inputFacets").path("subset");
+      }
+    }
+    assertThat(subset).as("input src_many in %s", event.path("inputs")).isNotNull();
+    assertThat(subset.path("partitionCount").asInt()).isEqualTo(total);
+    assertThat(subset.path("partitionRange").path("from").asText()).isEqualTo("p=0000");
+    assertThat(subset.path("partitionRange").path("to").asText())
+        .isEqualTo(String.format("p=%04d", total - 1));
+    JsonNode locations = subset.path("inputCondition").path("locations");
+    assertThat(locations.size()).isEqualTo(PartitionSubsetUtils.MAX_PARTITIONS);
+    assertThat(locations.get(0).asText()).endsWith("p=0005");
+  }
+
   private static JsonNode awaitCompleteEventWriting(String table) throws Exception {
     long deadline = System.currentTimeMillis() + 60_000;
     while (System.currentTimeMillis() < deadline) {
@@ -363,14 +393,26 @@ class PartitionSubsetUtilsTest {
   }
 
   @Test
-  void longListsAreCappedButCounted() {
+  void longListsKeepTheLatestPartitions() {
+    int total = PartitionSubsetUtils.MAX_PARTITIONS + 30;
     List<Map<String, String>> many = new ArrayList<>();
-    for (int i = 0; i < PartitionSubsetUtils.MAX_PARTITIONS + 30; i++) {
+    // newest first, to show the result does not depend on the order partitions arrive in
+    for (int i = total - 1; i >= 0; i--) {
       many.add(spec("pdate", String.format("p%04d", i)));
     }
     List<String> locations = PartitionSubsetUtils.locations("warehouse/events", many);
     assertThat(locations).hasSize(PartitionSubsetUtils.MAX_PARTITIONS);
-    assertThat(locations.get(0)).isEqualTo("warehouse/events/pdate=p0000");
+    assertThat(locations.get(0)).isEqualTo("warehouse/events/pdate=p0030");
+    assertThat(locations.get(locations.size() - 1))
+        .isEqualTo(String.format("warehouse/events/pdate=p%04d", total - 1));
+    assertThat(PartitionSubsetUtils.range(many))
+        .hasValueSatisfying(
+            range -> {
+              assertThat(range.get("from")).isEqualTo("pdate=p0000");
+              assertThat(range.get("to")).isEqualTo(String.format("pdate=p%04d", total - 1));
+            });
+    assertThat(PartitionSubsetUtils.range(many.subList(0, PartitionSubsetUtils.MAX_PARTITIONS)))
+        .isEmpty();
     assertThat(PartitionSubsetUtils.staticPartition(Collections.emptyList(), spec())).isEmpty();
   }
 }

@@ -58,11 +58,20 @@ public final class PartitionSubsetUtils {
 
   public static final String FACET_KEY = "subset";
 
-  /** Partitions listed per dataset; {@link #PARTITION_COUNT} still carries the real number. */
+  /**
+   * Partitions listed per dataset, the latest by name; {@link #PARTITION_COUNT} still carries the
+   * real number.
+   */
   public static final int MAX_PARTITIONS = 200;
 
   /** Extra field on the facet: how many partitions there were before the list was capped. */
   public static final String PARTITION_COUNT = "partitionCount";
+
+  /**
+   * Extra field on the facet when the list is capped: {@code from} and {@code to}, the first and
+   * last partition by name.
+   */
+  public static final String PARTITION_RANGE = "partitionRange";
 
   private PartitionSubsetUtils() {}
 
@@ -129,25 +138,48 @@ public final class PartitionSubsetUtils {
     // Attached by key rather than through the builder's subset(...) setter: the client's dataset
     // reducer rebuilds input facets from a fixed list of typed fields plus the keyed ones, and a
     // facet set through the setter is lost there.
-    facets
-        .getInputFacets()
-        .put(
-            FACET_KEY,
-            ol.newInputSubsetInputDatasetFacetBuilder()
-                .inputCondition(ol.newLocationSubsetCondition(locations(datasetName, partitions)))
-                .put(PARTITION_COUNT, partitions.size())
-                .build());
+    OpenLineage.InputSubsetInputDatasetFacetBuilder subset =
+        ol.newInputSubsetInputDatasetFacetBuilder()
+            .inputCondition(ol.newLocationSubsetCondition(locations(datasetName, partitions)))
+            .put(PARTITION_COUNT, partitions.size());
+    range(partitions).ifPresent(range -> subset.put(PARTITION_RANGE, range));
+    facets.getInputFacets().put(FACET_KEY, subset.build());
   }
 
-  /** {@code <dataset name>/<partition directory>} for at most {@link #MAX_PARTITIONS}. */
+  /**
+   * First and last partition by name, stated only when the list is capped. It bounds the read; it
+   * does not say every partition in between was read.
+   */
+  static Optional<Map<String, String>> range(List<Map<String, String>> partitions) {
+    if (partitions.size() <= MAX_PARTITIONS) {
+      return Optional.empty();
+    }
+    List<String> identifiers = new ArrayList<>(partitions.size());
+    for (Map<String, String> spec : partitions) {
+      identifiers.add(identifier(spec));
+    }
+    Map<String, String> range = new LinkedHashMap<>();
+    range.put("from", Collections.min(identifiers));
+    range.put("to", Collections.max(identifiers));
+    return Optional.of(range);
+  }
+
+  /**
+   * {@code <dataset name>/<partition directory>}, sorted by name. Above {@link #MAX_PARTITIONS}
+   * only the last ones are kept: partition names order by their values, so for the usual date and
+   * hour keys those are the most recent partitions.
+   */
   static List<String> locations(String datasetName, List<Map<String, String>> partitions) {
     String base = datasetName.endsWith("/") ? datasetName : datasetName + "/";
-    List<String> locations = new ArrayList<>();
+    List<String> identifiers = new ArrayList<>(partitions.size());
     for (Map<String, String> spec : partitions) {
-      if (locations.size() >= MAX_PARTITIONS) {
-        break;
-      }
-      locations.add(base + identifier(spec));
+      identifiers.add(identifier(spec));
+    }
+    Collections.sort(identifiers);
+    int from = Math.max(0, identifiers.size() - MAX_PARTITIONS);
+    List<String> locations = new ArrayList<>(identifiers.size() - from);
+    for (String identifier : identifiers.subList(from, identifiers.size())) {
+      locations.add(base + identifier);
     }
     return locations;
   }
