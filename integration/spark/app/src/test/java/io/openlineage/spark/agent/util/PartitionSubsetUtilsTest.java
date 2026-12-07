@@ -35,6 +35,7 @@ import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan;
 import org.apache.spark.sql.execution.datasources.InsertIntoHadoopFsRelationCommand;
 import org.apache.spark.sql.execution.datasources.LogicalRelation;
 import org.apache.spark.sql.hive.execution.InsertIntoHiveTable;
+import org.assertj.core.api.Assertions;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -163,6 +164,25 @@ class PartitionSubsetUtilsTest {
     return partitionsOf(json(outputDataset), "outputFacets", "outputCondition");
   }
 
+  /**
+   * The directory a partly dynamic insert states: one location, marked as a prefix, and no count
+   * since the plan does not say how many partitions end up under it.
+   */
+  private static String writtenPrefix(Object outputDataset) {
+    JsonNode dataset =
+        outputDataset instanceof JsonNode ? (JsonNode) outputDataset : json(outputDataset);
+    JsonNode subset = dataset.path("outputFacets").path("subset");
+    assertThat(subset.path("partitionPrefix").asBoolean())
+        .as("subset of %s", dataset.path("outputFacets"))
+        .isTrue();
+    assertThat(subset.has("partitionCount")).isFalse();
+    JsonNode locations = subset.path("outputCondition").path("locations");
+    assertThat(locations.size()).isEqualTo(1);
+    String prefix = dataset.path("name").asText() + "/";
+    assertThat(locations.get(0).asText()).startsWith(prefix);
+    return locations.get(0).asText().substring(prefix.length());
+  }
+
   private static JsonNode json(Object dataset) {
     return OpenLineageClientUtils.newObjectMapper().valueToTree(dataset);
   }
@@ -236,7 +256,7 @@ class PartitionSubsetUtilsTest {
   }
 
   @Test
-  void dynamicOrPartlyDynamicInsert_statesNothing() throws Exception {
+  void dynamicInsert_statesNothing_partlyDynamicStatesItsStaticPrefix() throws Exception {
     InsertIntoHadoopFsRelationCommand dynamic =
         find(
             analyzed("INSERT OVERWRITE TABLE dst_ds PARTITION (pdate) SELECT a, pdate FROM src_ds"),
@@ -253,11 +273,8 @@ class PartitionSubsetUtilsTest {
                 "INSERT OVERWRITE TABLE dst_hourly PARTITION (pdate='2026-11-19', phour) "
                     + "SELECT a, '05' FROM src_ds"),
             InsertIntoHadoopFsRelationCommand.class);
-    assertThat(
-            json(new InsertIntoHadoopFsRelationVisitor(context).apply(mixed).get(0))
-                .path("outputFacets")
-                .has("subset"))
-        .isFalse();
+    assertThat(writtenPrefix(new InsertIntoHadoopFsRelationVisitor(context).apply(mixed).get(0)))
+        .isEqualTo("pdate=2026-11-19");
 
     InsertIntoHadoopFsRelationCommand full =
         find(
@@ -339,6 +356,19 @@ class PartitionSubsetUtilsTest {
         .containsExactly("pdate=2026-11-18");
   }
 
+  /** A partly dynamic insert through the listener: the static column, marked as a prefix. */
+  @Test
+  void listenerEvent_statesTheStaticPrefixOfAPartlyDynamicInsert() throws Exception {
+    spark.sql(
+        "INSERT OVERWRITE TABLE dst_hourly PARTITION (pdate='2026-11-20', phour) "
+            + "SELECT a, '05' FROM src_ds");
+
+    JsonNode output = awaitCompleteEventWriting("dst_hourly").path("outputs").get(0);
+
+    assertThat(output.path("name").asText()).endsWith("dst_hourly");
+    assertThat(writtenPrefix(output)).isEqualTo("pdate=2026-11-20");
+  }
+
   /** A read of more partitions than the cap, through the listener, as the event carries it. */
   @Test
   void listenerEvent_statesRangeAndCountOfALongRead() throws Exception {
@@ -414,5 +444,20 @@ class PartitionSubsetUtilsTest {
     assertThat(PartitionSubsetUtils.range(many.subList(0, PartitionSubsetUtils.MAX_PARTITIONS)))
         .isEmpty();
     assertThat(PartitionSubsetUtils.staticPartition(Collections.emptyList(), spec())).isEmpty();
+  }
+
+  @Test
+  void staticPartitionKeepsOnlyTheLeadingStaticColumns() {
+    List<String> columns = java.util.Arrays.asList("pdate", "phour", "type");
+    assertThat(
+            PartitionSubsetUtils.staticPartition(
+                columns, spec("pdate", "2026-11-19", "phour", "05", "type", "a")))
+        .hasValueSatisfying(p -> assertThat(p).hasSize(3));
+    assertThat(
+            PartitionSubsetUtils.staticPartition(columns, spec("PDATE", "2026-11-19", "type", "a")))
+        .hasValueSatisfying(
+            p -> assertThat(p).containsExactly(Assertions.entry("pdate", "2026-11-19")));
+    assertThat(PartitionSubsetUtils.staticPartition(columns, spec("phour", "05"))).isEmpty();
+    assertThat(PartitionSubsetUtils.staticPartition(columns, spec())).isEmpty();
   }
 }

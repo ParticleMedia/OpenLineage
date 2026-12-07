@@ -47,8 +47,10 @@ import scala.Option;
  *   <li>reads: the partitions left after partition pruning. A scan of a whole table, or pruning
  *       that Spark resolves only at run time (dynamic partition pruning, tables whose partitions
  *       are not tracked in the catalog), states nothing;
- *   <li>writes: the partition of an {@code INSERT ... PARTITION} whose values are all static. A
- *       dynamic or partly dynamic insert states nothing.
+ *   <li>writes: the static values of an {@code INSERT ... PARTITION}. When every column is static
+ *       that is the partition written. When only the leading columns are, it is the directory the
+ *       written partitions are under, marked with {@link #PARTITION_PREFIX}. A fully dynamic insert
+ *       states nothing.
  * </ul>
  *
  * <p>Disable with {@code spark.openlineage.facets.subset.disabled=true}.
@@ -73,6 +75,13 @@ public final class PartitionSubsetUtils {
    */
   public static final String PARTITION_RANGE = "partitionRange";
 
+  /**
+   * Extra field on an output facet, {@code true} when the location is not a whole partition but the
+   * static leading columns of a partly dynamic insert: partitions under it were written, which ones
+   * is only known at run time.
+   */
+  public static final String PARTITION_PREFIX = "partitionPrefix";
+
   private PartitionSubsetUtils() {}
 
   /** Adds the partitions a scan of a file-source catalog table was pruned to, if any. */
@@ -94,7 +103,8 @@ public final class PartitionSubsetUtils {
   }
 
   /**
-   * Adds the partition an insert writes when every partition column has a static value.
+   * Adds what an insert's {@code PARTITION} clause states: the partition written when every column
+   * has a static value, or the prefix the written partitions share when only the leading ones do.
    *
    * @param datasetName name of the output dataset the facet is attached to
    * @param partitionColumns the table's partition columns, in order
@@ -113,16 +123,18 @@ public final class PartitionSubsetUtils {
         .ifPresent(
             partition -> {
               OpenLineage ol = context.getOpenLineage();
-              facets
-                  .getOutputFacets()
-                  .put(
-                      FACET_KEY,
-                      ol.newOutputSubsetOutputDatasetFacetBuilder()
-                          .outputCondition(
-                              ol.newLocationSubsetCondition(
-                                  locations(datasetName, Collections.singletonList(partition))))
-                          .put(PARTITION_COUNT, 1)
-                          .build());
+              OpenLineage.OutputSubsetOutputDatasetFacetBuilder subset =
+                  ol.newOutputSubsetOutputDatasetFacetBuilder()
+                      .outputCondition(
+                          ol.newLocationSubsetCondition(
+                              locations(datasetName, Collections.singletonList(partition))));
+              if (partition.size() == partitionColumns.size()) {
+                subset.put(PARTITION_COUNT, 1);
+              } else {
+                // how many partitions lie under the prefix is not stated by the plan
+                subset.put(PARTITION_PREFIX, true);
+              }
+              facets.getOutputFacets().put(FACET_KEY, subset.build());
             });
   }
 
@@ -262,6 +274,11 @@ public final class PartitionSubsetUtils {
     return names;
   }
 
+  /**
+   * The leading partition columns that have a static value, in table order; empty when the first
+   * column is dynamic. Static columns precede dynamic ones in an insert, so the result is the whole
+   * partition when it has every column and a directory prefix of the partitions otherwise.
+   */
   static Optional<Map<String, String>> staticPartition(
       List<String> partitionColumns, Map<String, String> staticValues) {
     if (partitionColumns == null || partitionColumns.isEmpty() || staticValues == null) {
@@ -271,12 +288,12 @@ public final class PartitionSubsetUtils {
     for (String column : partitionColumns) {
       String value = lookup(staticValues, column);
       if (value == null) {
-        // at least one dynamic column: the partitions written are only known at run time
-        return Optional.empty();
+        // dynamic from here on: the partitions written are only known at run time
+        break;
       }
       spec.put(column, value);
     }
-    return Optional.of(spec);
+    return spec.isEmpty() ? Optional.empty() : Optional.of(spec);
   }
 
   private static String lookup(Map<String, String> values, String column) {
