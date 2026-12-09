@@ -157,5 +157,30 @@ class PartitionSubsetFacetTest extends InMemoryHiveTestBase {
     assertThat(subset.path("inputCondition").path("partitions"))
         .hasSize(HivePartitionSubset.MAX_PARTITIONS);
     assertThat(subset.path("partitionCount").asInt()).isEqualTo(total);
+    // the latest by name are the ones listed, and the range bounds the whole read
+    JsonNode listed = subset.path("inputCondition").path("partitions");
+    assertThat(listed.get(0).path("identifier").asText()).isEqualTo("pdate=p0050");
+    assertThat(listed.get(HivePartitionSubset.MAX_PARTITIONS - 1).path("identifier").asText())
+        .isEqualTo("pdate=p0249");
+    assertThat(subset.path("partitionRange").path("from").asText()).isEqualTo("pdate=p0000");
+    assertThat(subset.path("partitionRange").path("to").asText()).isEqualTo("pdate=p0249");
+  }
+
+  @Test
+  void aListWithinTheCapCarriesNoRange() throws Exception {
+    createPartitionedTable("events", "pdate;string", "a;int");
+    Table events = table("events");
+
+    Set<ReadEntity> reads = new LinkedHashSet<>();
+    for (int i = 0; i < HivePartitionSubset.MAX_PARTITIONS; i++) {
+      reads.add(new ReadEntity(partition(events, String.format("p%04d", i))));
+    }
+
+    List<InputDataset> inputs = Faceting.getInputDatasets(context(reads, Collections.emptySet()));
+
+    JsonNode subset = json(inputs.get(0)).path("inputFacets").path(HivePartitionSubset.FACET_KEY);
+    assertThat(subset.path("inputCondition").path("partitions"))
+        .hasSize(HivePartitionSubset.MAX_PARTITIONS);
+    assertThat(subset.has("partitionRange")).isFalse();
   }
 }
